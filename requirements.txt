@@ -3,3 +3,5 @@ openai
 python-dotenv
 pandas
 openpyxl
+XlsxWriter
+python-docx

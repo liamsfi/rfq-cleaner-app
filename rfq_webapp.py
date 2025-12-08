@@ -1,3 +1,4 @@
+# rfq_webapp.py
 import os
 import json
 import re
@@ -9,8 +10,9 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 from openai import OpenAI
+from docx import Document
 
-from rfq_db import init_db, upsert_part, add_alternate_part
+from rfq_db import init_db, upsert_part, add_alternate_part, store_rfq_run
 
 # ------------------------------------------------------------
 # OpenAI client – supports local .env or Streamlit Cloud secrets
@@ -191,44 +193,10 @@ def looks_like_header(first_row: pd.Series) -> bool:
     return s.isalpha() and len(s) >= 5
 
 
-def process_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+def process_dataframe(df: pd.DataFrame, source_filename: str) -> pd.DataFrame:
     """
-    Core logic: take raw RFQ dataframe, update DB, return cleaned dataframe.
-
-    We support these layouts:
-
-    8 columns (short form):
-        0: QUOTE_NO
-        1: SEQ
-        2: CUSTOMER_CODE
-        3: COL4_DESC (PN / desc)
-        4: MFR_RAW
-        5: UOM
-        6: QTY
-        7: RDD_RAW
-
-    9 columns (normal form, no NOTES):
-        0: QUOTE_NO
-        1: SEQ
-        2: CUSTOMER_CODE
-        3: COL4_DESC
-        4: COL5_EXTRA
-        5: MFR_RAW
-        6: UOM
-        7: QTY
-        8: RDD_RAW
-
-    10 columns (full form with NOTES):
-        0: QUOTE_NO
-        1: SEQ
-        2: CUSTOMER_CODE
-        3: COL4_DESC
-        4: COL5_EXTRA
-        5: MFR_RAW
-        6: UOM
-        7: QTY
-        8: RDD_RAW
-        9: NOTES_RAW
+    Take raw RFQ dataframe, update DB, return cleaned dataframe.
+    Supports 8, 9 or 10 columns input.
     """
     from pandas import isna
 
@@ -269,7 +237,7 @@ def process_dataframe(df: pd.DataFrame) -> pd.DataFrame:
             "RDD_RAW",
         ]
         df["NOTES_RAW"] = ""
-    else:  # 10 columns
+    else:  # 10
         df = df.iloc[:, :10].copy()
         df.columns = [
             "QUOTE_NO",
@@ -295,10 +263,7 @@ def process_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         quote_no = "" if isna(row["QUOTE_NO"]) else str(row["QUOTE_NO"]).strip()
         seq = "" if isna(row["SEQ"]) else str(row["SEQ"]).strip()
 
-        if isna(row["CUSTOMER_CODE"]):
-            customer_code = ""
-        else:
-            customer_code = str(row["CUSTOMER_CODE"]).strip()
+        customer_code = "" if isna(row["CUSTOMER_CODE"]) else str(row["CUSTOMER_CODE"]).strip()
 
         row_dict = {
             "QUOTE_NO": quote_no,
@@ -313,7 +278,11 @@ def process_dataframe(df: pd.DataFrame) -> pd.DataFrame:
             "NOTES_RAW": "" if isna(row["NOTES_RAW"]) else str(row["NOTES_RAW"]),
         }
 
-        if not row_dict["CUSTOMER_CODE"] and not row_dict["COL4_DESC"] and not row_dict["COL5_EXTRA"]:
+        if (
+            not row_dict["CUSTOMER_CODE"]
+            and not row_dict["COL4_DESC"]
+            and not row_dict["COL5_EXTRA"]
+        ):
             continue
 
         status.text(f"Processing QUOTE {quote_no}, SEQ {seq} ({idx+1}/{total})")
@@ -360,8 +329,16 @@ def process_dataframe(df: pd.DataFrame) -> pd.DataFrame:
                 "QTY": row_dict["QTY"],
                 "RDD": rdd_clean,
                 "NOTES_EN": notes_en,
+                # pricing fields – empty for now, ready for use:
+                "SUPPLIER_NAME": "",
+                "UNIT_PRICE": None,
+                "CURRENCY": "",
+                "PRICE_VALID_TO": "",
             }
         )
+
+    if clean_rows:
+        store_rfq_run(conn, source_filename, clean_rows)
 
     conn.close()
 
@@ -373,17 +350,198 @@ def process_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ------------------------------------------------------------
+# RFQ DOCX document generator
+# ------------------------------------------------------------
+
+def create_rfq_docx_document(
+    cleaned_df: pd.DataFrame,
+    supplier_name: str,
+    requester_name: str,
+    rfq_reference: str,
+    additional_notes: str = "",
+) -> BytesIO:
+    """Build a professional RFQ Word document (.docx)."""
+    doc = Document()
+
+    quote_no = (
+        cleaned_df["QUOTE_NO"].dropna().astype(str).str.strip().replace("nan", "").iloc[0]
+        if "QUOTE_NO" in cleaned_df.columns and len(cleaned_df) > 0
+        else ""
+    )
+
+    supplier_name = supplier_name or "SUPPLIER"
+    requester_name = requester_name or "REQUESTER"
+    rfq_reference = rfq_reference or (f"RFQ {quote_no}" if quote_no else "REQUEST FOR QUOTATION")
+
+    title = doc.add_heading("REQUEST FOR QUOTATION (RFQ)", level=1)
+    title.alignment = 0
+
+    p = doc.add_paragraph()
+    p.add_run("RFQ Reference: ").bold = True
+    p.add_run(rfq_reference)
+
+    if quote_no:
+        p = doc.add_paragraph()
+        p.add_run("Customer Quote No: ").bold = True
+        p.add_run(quote_no)
+
+    p = doc.add_paragraph()
+    p.add_run("Requester: ").bold = True
+    p.add_run(requester_name)
+
+    p = doc.add_paragraph()
+    p.add_run("Intended Supplier: ").bold = True
+    p.add_run(supplier_name)
+
+    if additional_notes:
+        doc.add_paragraph()
+        p = doc.add_paragraph()
+        p.add_run("RFQ Notes:").bold = True
+        doc.add_paragraph(additional_notes)
+
+    doc.add_paragraph()
+    doc.add_paragraph(
+        "Please provide your best pricing and lead time for the following items:"
+    )
+
+    cols = [
+        "SEQ",
+        "CUSTOMER_CODE",
+        "PART_NUMBER",
+        "ALT_PARTS",
+        "DESCRIPTION_EN",
+        "MFR_CLEAN",
+        "UOM",
+        "QTY",
+        "RDD",
+        "NOTES_EN",
+    ]
+
+    table = doc.add_table(rows=1, cols=len(cols))
+    table.style = "Table Grid"
+
+    hdr_cells = table.rows[0].cells
+    for idx, col in enumerate(cols):
+        hdr_cells[idx].text = col.replace("_", " ")
+
+    for _, row in cleaned_df.iterrows():
+        row_cells = table.add_row().cells
+        for idx, col in enumerate(cols):
+            value = row.get(col, "")
+            if value is None:
+                value = ""
+            row_cells[idx].text = str(value)
+
+    doc.add_paragraph()
+    doc.add_paragraph(
+        "When responding, please reference the RFQ reference above and include any "
+        "minimum order quantities, packaging requirements, and applicable terms."
+    )
+
+    buffer = BytesIO()
+    doc.save(buffer)
+    buffer.seek(0)
+    return buffer
+
+
+# ------------------------------------------------------------
+# RFQ history + pricing helpers
+# ------------------------------------------------------------
+
+def load_rfq_list() -> pd.DataFrame:
+    conn = init_db(str(DB_PATH))
+    df = pd.read_sql_query(
+        """
+        SELECT id, quote_no, source_filename, created_at
+        FROM rfqs
+        ORDER BY created_at DESC
+        """,
+        conn,
+    )
+    conn.close()
+    return df
+
+
+def load_rfq_lines_with_pricing(rfq_id: int) -> pd.DataFrame:
+    conn = init_db(str(DB_PATH))
+    df = pd.read_sql_query(
+        """
+        SELECT
+            id,
+            seq,
+            customer_code,
+            part_number,
+            alt_parts,
+            description_en,
+            mfr_clean,
+            uom,
+            qty,
+            rdd,
+            notes_en,
+            supplier_name,
+            unit_price,
+            currency,
+            price_valid_to
+        FROM rfq_lines
+        WHERE rfq_id = ?
+        ORDER BY seq
+        """,
+        conn,
+        params=(rfq_id,),
+    )
+    conn.close()
+    return df
+
+
+def save_rfq_pricing(edited_df: pd.DataFrame) -> None:
+    """Persist pricing fields back into rfq_lines."""
+    conn = init_db(str(DB_PATH))
+    cur = conn.cursor()
+
+    for _, row in edited_df.iterrows():
+        line_id = int(row["id"])
+        supplier_name = (row.get("supplier_name") or "").strip()
+        currency = (row.get("currency") or "").strip()
+        price_valid_to = (row.get("price_valid_to") or "").strip()
+
+        unit_price_val = row.get("unit_price")
+        if pd.isna(unit_price_val):
+            unit_price = None
+        else:
+            try:
+                unit_price = float(unit_price_val)
+            except Exception:
+                unit_price = None
+
+        cur.execute(
+            """
+            UPDATE rfq_lines
+               SET supplier_name = ?,
+                   unit_price = ?,
+                   currency = ?,
+                   price_valid_to = ?
+             WHERE id = ?
+            """,
+            (supplier_name, unit_price, currency, price_valid_to, line_id),
+        )
+
+    conn.commit()
+    conn.close()
+
+
+# ------------------------------------------------------------
 # Streamlit UI
 # ------------------------------------------------------------
 
-st.set_page_config(page_title="RFQ Cleaner", page_icon="⚙️", layout="wide")
+st.set_page_config(page_title="RFQ Cleaning Web App", page_icon="⚙️", layout="wide")
 
-st.title("⚙️ RFQ Cleaning Web App")
+st.title("⚙️ RFQ Cleaning & Pricing Web App")
 
 st.write(
     "Upload a raw RFQ Excel file. "
     "The app will clean descriptions, manufacturers, RDD, remove Korean, "
-    "update a local parts database, and let you download a cleaned Excel."
+    "update a local parts database, store the RFQ in the DB, "
+    "generate a professional RFQ document, and let you manage pricing for all stored RFQs."
 )
 
 if API_KEY:
@@ -392,6 +550,8 @@ else:
     st.error("OPENAI_API_KEY is not set. Configure it in `.env` (local) or Streamlit secrets (cloud).")
 
 uploaded_file = st.file_uploader("Upload RFQ Excel (.xlsx)", type=["xlsx"])
+
+cleaned_df = None
 
 if uploaded_file is not None:
     st.write(f"**File:** {uploaded_file.name}")
@@ -407,27 +567,126 @@ if uploaded_file is not None:
             else:
                 with st.spinner("Processing RFQ with GPT..."):
                     try:
-                        cleaned_df = process_dataframe(raw_df)
+                        cleaned_df = process_dataframe(raw_df, uploaded_file.name)
                     except Exception as e:
                         st.error(f"Error while processing RFQ: {e}")
                     else:
-                        st.success("RFQ processed successfully.")
-
-                        st.subheader("Preview of cleaned data")
-                        st.dataframe(cleaned_df.head(50))
-
-                        buffer = BytesIO()
-                        cleaned_df.to_excel(buffer, index=False)
-                        buffer.seek(0)
-
-                        base_name = Path(uploaded_file.name).stem
-                        out_name = f"{base_name}_clean.xlsx"
-
-                        st.download_button(
-                            label="⬇️ Download cleaned RFQ",
-                            data=buffer,
-                            file_name=out_name,
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        )
+                        st.success("RFQ processed and stored successfully.")
+                        st.session_state["cleaned_df"] = cleaned_df
 else:
     st.info("Upload an Excel file to begin.")
+
+# If we have a cleaned DF in session, show downloads
+if "cleaned_df" in st.session_state:
+    cleaned_df = st.session_state["cleaned_df"]
+
+if cleaned_df is not None:
+    st.subheader("Preview of cleaned data")
+    st.dataframe(cleaned_df.head(50))
+
+    # Cleaned RFQ export (Excel table)
+    buffer_clean = BytesIO()
+    cleaned_df.to_excel(buffer_clean, index=False)
+    buffer_clean.seek(0)
+    base_name = Path(uploaded_file.name).stem if uploaded_file is not None else "rfq"
+    out_name_clean = f"{base_name}_clean.xlsx"
+
+    st.download_button(
+        label="⬇️ Download cleaned RFQ table (Excel)",
+        data=buffer_clean,
+        file_name=out_name_clean,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+    st.markdown("### Professional RFQ document")
+
+    supplier_name = st.text_input("Supplier name (for the RFQ doc)", "")
+    requester_name = st.text_input("Your company / requester (for the RFQ doc)", "")
+    rfq_ref = st.text_input("RFQ reference / subject", "")
+    rfq_notes = st.text_area("High-level RFQ notes (optional)", "")
+
+    rfq_doc_buffer = create_rfq_docx_document(
+        cleaned_df,
+        supplier_name=supplier_name,
+        requester_name=requester_name,
+        rfq_reference=rfq_ref,
+        additional_notes=rfq_notes,
+    )
+
+    out_name_doc = f"{base_name}_RFQ_document.docx"
+    st.download_button(
+        label="⬇️ Download RFQ document (.docx)",
+        data=rfq_doc_buffer,
+        file_name=out_name_doc,
+        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+
+# ------------------------------------------------------------
+# RFQ HISTORY & PRICING SECTION
+# ------------------------------------------------------------
+
+st.markdown("---")
+st.header("📚 RFQ History & 💰 Pricing")
+
+rfq_list_df = load_rfq_list()
+
+if rfq_list_df.empty:
+    st.info("No RFQs stored yet. Process an RFQ above and it will appear here.")
+else:
+    def _label(row):
+        q = row["quote_no"] or "(no quote)"
+        fname = row["source_filename"] or "(no file)"
+        created = row["created_at"]
+        return f"{q}  |  {fname}  |  {created}"
+
+    rfq_list_df["label"] = rfq_list_df.apply(_label, axis=1)
+
+    selected_label = st.selectbox(
+        "Select an RFQ to view / edit pricing:",
+        options=rfq_list_df["label"].tolist(),
+    )
+
+    selected_row = rfq_list_df[rfq_list_df["label"] == selected_label].iloc[0]
+    selected_rfq_id = int(selected_row["id"])
+
+    st.write(f"**Selected RFQ ID:** {selected_rfq_id}")
+    st.write(f"**Quote No:** {selected_row['quote_no']}")
+    st.write(f"**Source file:** {selected_row['source_filename']}")
+    st.write(f"**Created at:** {selected_row['created_at']}")
+
+    lines_df = load_rfq_lines_with_pricing(selected_rfq_id)
+
+    if lines_df.empty:
+        st.warning("No lines found for this RFQ.")
+    else:
+        st.subheader("RFQ Lines with Pricing")
+
+        editable_df = st.data_editor(
+            lines_df,
+            num_rows="fixed",
+            hide_index=True,
+            column_config={
+                "id": st.column_config.NumberColumn("id", disabled=True),
+                "seq": st.column_config.TextColumn("SEQ", disabled=True),
+                "customer_code": st.column_config.TextColumn("CUSTOMER CODE", disabled=True),
+                "part_number": st.column_config.TextColumn("PART NUMBER", disabled=True),
+                "alt_parts": st.column_config.TextColumn("ALT PARTS", disabled=True),
+                "description_en": st.column_config.TextColumn("DESCRIPTION", disabled=True),
+                "mfr_clean": st.column_config.TextColumn("MFR", disabled=True),
+                "uom": st.column_config.TextColumn("UOM", disabled=True),
+                "qty": st.column_config.NumberColumn("QTY", disabled=True),
+                "rdd": st.column_config.TextColumn("RDD", disabled=True),
+                "notes_en": st.column_config.TextColumn("NOTES", disabled=True),
+                "supplier_name": st.column_config.TextColumn("SUPPLIER NAME"),
+                "unit_price": st.column_config.NumberColumn("UNIT PRICE"),
+                "currency": st.column_config.TextColumn("CURRENCY"),
+                "price_valid_to": st.column_config.TextColumn("PRICE VALID TO"),
+            },
+        )
+
+        if st.button("💾 Save pricing changes for this RFQ"):
+            try:
+                save_rfq_pricing(editable_df)
+                st.success("Pricing saved to database.")
+            except Exception as e:
+                st.error(f"Failed to save pricing: {e}")
